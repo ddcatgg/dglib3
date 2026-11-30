@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
 
+import os
+import re
 import time
 import logging
+import datetime
+from logging.handlers import TimedRotatingFileHandler
 
 
 class LogTimeContext(object):
@@ -169,3 +173,98 @@ class ThroughputReporter:
                 return f"{speed:.2f} {unit}"
             speed /= 1024.0
         return f"{speed:.2f} TB/s"
+
+
+class DailyFileHandler(TimedRotatingFileHandler):
+    """
+    所有日志文件名（**含正在写入的当前文件**）都以 .YYYY-MM-DD.log 结尾的按天滚动 Handler，
+    例如 prefix="logs/app"（或 "logs/app.log"）生成 `logs/app.2026-11-30.log`，午夜换新文件。
+
+    标准库两个现成 Handler 都做不到这个命名：
+    - RotatingFileHandler       按大小切，备份名是 `.1` / `.2`；
+    - TimedRotatingFileHandler  按时间切，但滚动名是 `app.log.2026-11-30`
+      （日期缀在整个文件名末尾，`.log` 反而落在日期前面）。
+
+    本类借用 TimedRotatingFileHandler 的午夜定时机制（when="midnight"），但 doRollover
+    不做重命名：直接把写入目标切到"新日期"的文件名。旧文件本来就自带正确日期，无需改名；
+    于是任何时刻看目录，每个日志文件都符合命名约定。
+
+    :param prefix:     日志文件基础路径，可带可不带 .log 扩展名（日期插在根名与扩展名之间）
+    :param backupCount: 保留最近 N 天的日志文件，更早的在新一天滚动时删除；0 表示永不清理
+    :param encoding:   文件编码，默认 utf-8
+
+    用法：
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(), DailyFileHandler("logs/app", backupCount=30)],
+        )
+
+    实现备注（踩过的坑）：doRollover 里清理过期文件必须放在**新文件创建之后**——
+    新文件此刻才在目录里出现，若先清理，"保留最新 backupCount 个"会把多出来的
+    名额错给最旧的旧文件（backupCount=2 时 5 个文件只删掉最旧 2 个，多留 1 个）。
+    """
+
+    def __init__(self, prefix: str, backupCount: int = 30, encoding: str = "utf-8"):
+        # 统一拆出"根名 + 扩展名"，扩展名缺省补 .log（日期插在两者之间）
+        abs_prefix = os.path.abspath(prefix)
+        root, ext = os.path.splitext(abs_prefix)
+        self._root = root
+        self._ext = ext or ".log"
+        # 滚动清理与标准库不同（匹配自定义文件名），故重写 doRollover，备份策略沿用 backupCount 语义
+        super().__init__(self._dated(datetime.date.today()), when="midnight",
+                         backupCount=backupCount, encoding=encoding, delay=False)
+
+    def _dated(self, d):
+        return "%s.%s%s" % (self._root, d.isoformat(), self._ext)
+
+    def doRollover(self):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        # rolloverAt 是下一个本地午夜的 epoch 秒数，它落在哪天新文件就叫哪天；
+        # 旧文件（含正在写的）名字里已有自己的日期，直接换目标即可，无需重命名。
+        self.baseFilename = os.path.abspath(
+            self._dated(datetime.date.fromtimestamp(self.rolloverAt))
+        )
+        if not self.delay:
+            self.stream = self._open()
+        # 清理必须在**新文件创建之后**做（原因见类 docstring 实现备注）
+        if self.backupCount > 0:
+            for old in self._expired_files():
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass  # 删不掉不阻断滚动（如被占用），下个周期再试
+        # —— 以下推进 rolloverAt，逻辑与标准库 TimedRotatingFileHandler.doRollover 一致 ——
+        currentTime = int(time.time())
+        newRolloverAt = self.computeRollover(currentTime)
+        while newRolloverAt <= currentTime:
+            newRolloverAt += self.interval
+        if not self.utc:  # 本地时区下跨 DST 的钟摆修正（东八区无 DST，纯兜底）
+            dstNow = time.localtime(currentTime)[-1]
+            dstAtRollover = time.localtime(newRolloverAt)[-1]
+            if dstNow != dstAtRollover:
+                newRolloverAt += -3600 if dstNow else 3600
+        self.rolloverAt = newRolloverAt
+
+    def _expired_files(self):
+        """列出超出 backupCount 的旧日期日志文件（按日期从新到旧保留，其余返回待删）。"""
+        dir_name = os.path.dirname(self._root)
+        prefix = os.path.basename(self._root)
+        pat = re.compile(r"^%s\.(\d{4}-\d{2}-\d{2})%s$" % (re.escape(prefix), re.escape(self._ext)))
+        dated = []
+        try:
+            names = os.listdir(dir_name)
+        except OSError:
+            return []
+        for name in names:
+            m = pat.match(name)
+            if m:
+                try:
+                    dated.append((datetime.datetime.strptime(m.group(1), "%Y-%m-%d").date(),
+                                  os.path.join(dir_name, name)))
+                except ValueError:
+                    continue  # 日期段非法的文件不纳入清理
+        dated.sort(reverse=True)  # 新的在前
+        return [path for _, path in dated[self.backupCount:]]
